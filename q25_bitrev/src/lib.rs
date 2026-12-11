@@ -170,7 +170,85 @@ pub fn baseline(buf: &mut [u32]) -> Result<(), RevError> {
 
 // ---- 待实现 ----
 
+/// 8 位下标反转查表（编译期常量，占用 256 字节静态只读内存）。
+const REV8: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut v = i as u8;
+        let mut r = 0u8;
+        let mut b = 0;
+        while b < 8 {
+            r = (r << 1) | (v & 1);
+            v >>= 1;
+            b += 1;
+        }
+        t[i] = r;
+        i += 1;
+    }
+    t
+};
+
 /// 原地按低位反转重排 `buf`；空序列、非 2 的幂、点数超过 65536 返回对应错误。
+///
+/// 实现只用对合交换：对每个下标 `i`，若 `rev(i) > i` 则交换 `i` 与 `rev(i)`。
+/// `rev` 是对合，因此一次交换同时安放两个点，循环结束后每个位置 `i`
+/// 恰好持有原序列第 `rev(i)` 位的值。全程零堆分配、无共享可变状态。
+///
+/// 低位与高位分别用 256 项的 8 位反转表求得，单点只需一次查表、移位与或运算；
+/// 交换成对进行，所以一半的点根本不产生内存访问。
+/// 大点数按行枚举：内层让目标行顺序推进，两侧数组都只顺序各扫一遍，缓存行各只碰一次。
 pub fn bitrev_permute(buf: &mut [u32]) -> Result<(), RevError> {
-    todo!()
+    let ke = bits_of(buf.len())?;
+    // 点数为 1（k = 0）或 2（k = 1）时，低位反转是恒等置换。
+    if ke <= 1 {
+        return Ok(());
+    }
+    // SAFETY: 下面所有下标都严格小于 n = buf.len()；
+    // 仅在 i < r 时交换，故两个下标互异；指针由同一有效切片派生，对齐与生命周期均满足。
+    unsafe {
+        bitrev_core(buf.as_mut_ptr(), ke);
+    }
+    Ok(())
+}
+
+#[inline(always)]
+unsafe fn bitrev_core(p: *mut u32, k: usize) {
+    if k <= 8 {
+        // 小点数：下标已在一个 256 项表内，直接查表。
+        let shift = 8 - k;
+        let n = 1usize << k;
+        let mut i = 1usize;
+        while i < n {
+            let r = (REV8[i] >> shift) as usize;
+            if i < r {
+                std::ptr::swap(p.add(i), p.add(r));
+            }
+            i += 1;
+        }
+        return;
+    }
+    // 大点数：把 k 位下标切成 (高 hi_bits 位 | 低 8 位)：h = i >> 8, l = i & 0xff。
+    //   rev_k(i) = (rev8(l) << hi_bits) | rev_hi(h)
+    // 外层固定 i 的高段 a，配对点 r 的高段 x = rev8(l)，于是 l = rev8(x)：
+    // 内层让目标行 x 顺序推进，两侧数组都只按顺序各扫一遍（i 侧在同一行内游走，
+    // r 侧整行整行地读），每个缓存行各只碰一次。由 i < r 可知 x >= a << hi_shift。
+    let hi_bits = k - 8;
+    let hi_rows = 1usize << hi_bits;
+    let hi_shift = 8 - hi_bits;
+    let mut a = 0usize;
+    while a < hi_rows {
+        let ra = (REV8[a] >> hi_shift) as usize;
+        let row = a << 8;
+        let mut x = a << hi_shift;
+        while x < 256 {
+            let i = row | REV8[x] as usize;
+            let r = (x << hi_bits) | ra;
+            if i < r {
+                std::ptr::swap(p.add(i), p.add(r));
+            }
+            x += 1;
+        }
+        a += 1;
+    }
 }
